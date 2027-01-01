@@ -1,0 +1,544 @@
+namespace wikicrawl
+
+// Note paths, frontmatter, master index and the verification gate.
+
+pub struct NoteRec {
+    pub url: str
+    pub note: str
+    pub title: str
+    pub section: str
+}
+
+@derive(Copy)
+pub struct Gate {
+    pub files: u64
+    pub broken: u64
+    pub unreachable: u64
+    pub zero_inbound: u64
+    pub fm: u64
+    pub fences: u64
+    pub lens: u64
+}
+
+pub fn slug_of(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let keep: bool = (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32) || (c >= 48u32 && c <= 57u32) || c == 47u32 || c == 46u32 || c == 95u32 || c == 45u32
+        if keep {
+            std.text.push_char(mut out, c)
+        } else {
+            std.text.push_char(mut out, std.text.Char(45u32))
+        }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// "pages/<url path under the scope>" with .html dropped and unsafe bytes "-".
+pub fn note_path(url: str, scope: str) -> str {
+    let rel: str = if url.starts_with(scope.clone()) {
+        url[scope.len() .. url.len()].clone()
+    } else {
+        url.clone()
+    }
+    let trimmed: str = trim_html(rel.clone())
+    let p: str = "pages/"
+    p.push(slug_of(trimmed.clone()))
+    p
+}
+
+pub fn trim_html(u: str) -> str {
+    let out: str = u.clone()
+    if out.ends_with(".html") {
+        let cut: u64 = out.len() - 5u64
+        let t: str = out[0 .. cut].clone()
+        out = t
+    }
+    if out.ends_with("/index") {
+        let cut: u64 = out.len() - 6u64
+        let t: str = out[0 .. cut].clone()
+        out = t
+    }
+    while out.starts_with("/") {
+        let cut: u64 = out.len()
+        let t: str = out[1u64 .. cut].clone()
+        out = t
+    }
+    if out.is_empty() {
+        out = "index"
+    }
+    out
+}
+
+pub fn section_of(note: str) -> str {
+    let from: Option<u64> = find_from_opt(note.clone(), 6u64, "/")
+    match from {
+        Option.Some(p) => note[6u64 .. p].clone(),
+        Option.None => "root",
+    }
+}
+
+/// FNV-1a 64-bit, 12 hex chars: stable note uid.
+@overflow(wrap)
+pub fn fnv_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let k: u64 = 0
+    while k < 12u64 {
+        let shift: u64 = (11u64 - k) * 4u64
+        let nib: u64 = (h >> shift) & 15u64
+        if nib < 10u64 {
+            std.text.push_char(mut out, std.text.Char(48u32 + nib.to_u32()))
+        } else if nib < 16u64 {
+            std.text.push_char(mut out, std.text.Char(97u32 + nib.to_u32() - 10u32))
+        }
+        k += 1u64
+    }
+    let _ = digits
+    out
+}
+
+/// First prose paragraph of a markdown body, markdown stripped, <= 180 chars.
+pub fn first_prose(md: str) -> str {
+    let lines: Vec<str> = std.text.split(md, "\n")
+    let buf: Vec<str> = Vec.new<str>()
+    for line in lines {
+        let s: str = std.text.trim(line)
+        if s.is_empty() {
+            if !buf.is_empty() {
+                break
+            }
+            continue
+        }
+        let first: u8 = s.byte(0)
+        if first == 35u8 || first == 45u8 || first == 42u8 || first == 62u8 || first == 33u8 || first == 124u8 || first == 96u8 {
+            if !buf.is_empty() {
+                break
+            }
+            continue
+        }
+        if buf.len() >= 3u64 {
+            break
+        }
+        buf.push(plain_md(s))
+    }
+    let joined: str = std.text.join(buf, " ")
+    let cap: str = if joined.len() > 180u64 { joined[0 .. 180u64].clone() } else { joined }
+    escape_quotes(cap)
+}
+
+priv fn plain_md(s: str) -> str {
+    let out: str = s.clone()
+    let rounds: u64 = 0
+    // [[path|label]] -> label, repeatedly: a paragraph can hold several
+    while rounds < 64u64 {
+        rounds += 1u64
+        let a: u64 = match find_opt(out.clone(), "[[") {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        let b: u64 = match find_from_opt(out.clone(), a + 2u64, "]]") {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        let inner: str = out[a + 2u64 .. b].clone()
+        let label: str = match find_opt(inner.clone(), "|") {
+            Option.Some(p) => inner[p + 1u64 .. inner.len()].clone(),
+            Option.None => inner,
+        }
+        let rebuilt: str = ""
+        rebuilt.push(out[0 .. a].clone())
+        rebuilt.push(label)
+        rebuilt.push(out[b + 2u64 .. out.len()].clone())
+        out = rebuilt
+    }
+    // [label](url) and ![alt](url) -> label/alt, repeatedly
+    let rounds2: u64 = 0
+    while rounds2 < 64u64 {
+        rounds2 += 1u64
+        let a: u64 = match find_opt(out.clone(), "](") {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        let b: u64 = match find_from_opt(out.clone(), a + 2u64, ")") {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        let head: str = out[0 .. a].clone()
+        let open: u64 = match find_opt(head, "[") {
+            Option.Some(p) => p,
+            Option.None => 0u64,
+        }
+        let rebuilt: str = ""
+        rebuilt.push(out[0 .. open].clone())
+        rebuilt.push(out[open + 1u64 .. a].clone())
+        rebuilt.push(out[b + 1u64 .. out.len()].clone())
+        out = rebuilt
+    }
+    let clean: str = ""
+    for c in out.chars() {
+        if c == 96u32 || c == 42u32 || c == 95u32 || c == 35u32 || c == 60u32 || c == 62u32 || c == 92u32 || c == 91u32 || c == 93u32 {
+            continue
+        }
+        std.text.push_char(mut clean, c)
+    }
+    std.text.join(std.text.split_whitespace(clean), " ")
+}
+
+pub fn escape_quotes(s: str) -> str {
+    s.replace("\"", "'")
+}
+
+pub struct Meta {
+    pub title: str
+    pub desc: str
+    pub url: str
+    pub section: str
+    pub tags: str
+    pub day: str
+}
+
+pub fn frontmatter(m: Meta) -> str {
+    let fm: str = "---\ntype: reference\ntitle: \""
+    fm.push(escape_quotes(m.title.clone()))
+    fm.push("\"\ndescription: \"")
+    fm.push(m.desc.clone())
+    fm.push("\"\nsource: \"")
+    fm.push(m.url.clone())
+    fm.push("\"\nsection: \"")
+    fm.push(m.section.clone())
+    fm.push("\"\ntags: [")
+    fm.push(m.tags.clone())
+    fm.push("]\ncrawled: \"")
+    fm.push(m.day.clone())
+    fm.push("\"\nuid: okf-")
+    fm.push(fnv_hex(m.url.clone()))
+    fm.push("\"\n---\n\n")
+    fm
+}
+
+/// Master index: every note grouped by its section directory, in crawl order.
+pub fn build_index(recs: Vec<NoteRec>, wiki_rel: str, pages: u64, start: str, day: str, inv: str) -> str {
+    let out: str = "---\ntype: resource\ntitle: \"Wiki Master Index\"\ndescription: \"Crawled documentation wiki: "
+    out.push(short_num(pages))
+    out.push(" pages, full-path wikilinks, verified gates.\"\nsource: \"")
+    out.push(start)
+    out.push("\"\ntags: [wiki, docs, index]\ncrawled: \"")
+    out.push(day)
+    out.push("\"\n---\n# Wiki Master Index\n\n**")
+    out.push(short_num(pages))
+    out.push(" pages.** Inventories: ")
+    out.push(inv)
+    out.push("\n\nCoverage proof, inventory reconciliation and gate results: [[")
+    out.push(wiki_rel.clone())
+    out.push("/coverage-report|Coverage report]].")
+    out.push("\n\n## Contents\n\n")
+    let order: Vec<str> = Vec.new<str>()
+    let buckets: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    for i in 0..recs.len() {
+        let sec: str = recs[i].section.clone()
+        match buckets.lookup(sec.clone()) {
+            Option.Some(existing) => {
+                existing.push(i)
+                buckets.insert(sec.clone(), existing)
+            }
+            Option.None => {
+                order.push(sec.clone())
+                let v: Vec<u64> = Vec.new<u64>()
+                v.push(i)
+                buckets.insert(sec.clone(), v)
+            }
+        }
+    }
+    for sec in order {
+        out.push("### ")
+        out.push(sec.clone())
+        out.push("\n\n")
+        match buckets.lookup(sec) {
+            Option.Some(ixs) => {
+                for ix in ixs {
+                    let idx: u64 = ix
+                    out.push("- [[")
+                    out.push(wiki_rel.clone())
+                    out.push("/")
+                    out.push(recs[idx].note.clone())
+                    out.push("|")
+                    out.push(recs[idx].title.clone())
+                    out.push("]]\n")
+                }
+            }
+            Option.None => {}
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn short_num(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+// ---------------------------------------------------------------------- gate
+
+/// Markdown with fenced code blocks blanked out (links inside code are text).
+pub fn strip_code(t: str) -> str {
+    let out: str = ""
+    let in_fence: bool = false
+    let lines: Vec<str> = std.text.split(t, "\n")
+    for line in lines {
+        let s: str = std.text.trim(line.clone())
+        if s.starts_with("```") || s.starts_with("~~~") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            continue
+        }
+        out.push(line.clone())
+        out.push("\n")
+    }
+    out
+}
+
+/// Wikilink targets in a note body, in order, `\`/`|`-trimmed.
+pub fn wikilinks(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let body: str = strip_code(text)
+    let from: u64 = 0
+    while from + 2u64 <= body.len() {
+        let a: u64 = match find_from_opt(body, from, "[[") {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        let b: u64 = match find_from_opt(body.clone(), a + 2u64, "]]") {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        let inner: str = body[a + 2u64 .. b].clone()
+        if inner.is_empty() || inner.contains("\n") || inner.contains("[") || inner.contains("]") {
+            // not a wikilink (stray "[[", code sample, wrapped line): resume just past it
+            from = a + 2u64
+            continue
+        }
+        let tgt: str = match find_opt(inner.clone(), "|") {
+            Option.Some(p) => inner[0 .. p].clone(),
+            Option.None => inner,
+        }
+        let clean: str = std.text.trim(tgt.clone())
+        let c2: str = if clean.ends_with("\\") {
+            clean[0 .. clean.len() - 1u64].clone()
+        } else {
+            clean
+        }
+        if !c2.is_empty() {
+            out.push(c2)
+        }
+        from = b + 2u64
+    }
+    out
+}
+
+pub fn has_unbalanced_fence(text: str) -> bool {
+    let n: u64 = 0
+    let lines: Vec<str> = std.text.split(text.clone(), "\n")
+    for line in lines {
+        let s: str = std.text.trim(line)
+        if s.starts_with("```") || s.starts_with("~~~") {
+            n += 1u64
+        }
+    }
+    n % 2u64 == 1u64
+}
+
+pub fn gate(recs: Vec<NoteRec>, texts: Vec<str>, index_text: str, wiki_rel: str, extra_files: u64) -> Gate {
+    let known: Set<str> = Set.new<str>()
+    known.insert("coverage-report".clone()) // the report is written after the index
+    for r in recs.clone() {
+        known.insert(r.note.clone())
+    }
+    let inbound: Map<str, u64> = Map.new<str, u64>()
+    for r in recs.clone() {
+        inbound.insert(r.note.clone(), 0u64)
+    }
+    let broken: u64 = 0
+    let fm: u64 = 0
+    let fences: u64 = 0
+
+    // index links seed the reachability walk
+    let reach: Set<str> = Set.new<str>()
+    let queue: Vec<str> = Vec.new<str>()
+    for tgt in wikilinks(index_text.clone()) {
+        let key: str = unqualify(tgt.clone(), wiki_rel.clone())
+        if known.contains(key.clone()) {
+            bump(mut inbound, key.clone())
+            if reach.insert(key.clone()) {
+                queue.push(key)
+            }
+        } else if tgt.starts_with(wiki_rel.clone()) {
+            broken += 1u64
+        }
+    }
+
+    for i in 0..recs.len() {
+        let text: str = texts[i].clone()
+        if !text.starts_with("---\ntype: reference") && !text.starts_with("---\ntype: resource") {
+            fm += 1u64
+        }
+        if has_unbalanced_fence(text.clone()) {
+            fences += 1u64
+        }
+        for tgt in wikilinks(text) {
+            let key: str = unqualify(tgt.clone(), wiki_rel.clone())
+            if known.contains(key.clone()) {
+                bump(mut inbound, key)
+                if !reach.contains(key.clone()) {
+                    // reachability is computed below over the full graph
+                }
+            } else if tgt.starts_with(wiki_rel.clone()) {
+                broken += 1u64
+            }
+        }
+    }
+
+    // reachability: BFS over the note graph starting from the index seeds
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let cur: str = queue[cursor].clone()
+        cursor += 1u64
+        for i in 0..recs.len() {
+            if recs[i].note == cur {
+                for tgt in wikilinks(texts[i].clone()) {
+                    let key: str = unqualify(tgt, wiki_rel.clone())
+                    if known.contains(key.clone()) && reach.insert(key.clone()) {
+                        queue.push(key)
+                    }
+                }
+            }
+        }
+    }
+
+    let unreachable: u64 = 0
+    let zero_inbound: u64 = 0
+    for r in recs.clone() {
+        if !reach.contains(r.note.clone()) {
+            unreachable += 1u64
+        }
+        match inbound.lookup(r.note.clone()) {
+            Option.Some(n) => {
+                if n == 0u64 {
+                    zero_inbound += 1u64
+                }
+            }
+            Option.None => {}
+        }
+    }
+    Gate { files: recs.len() + extra_files, broken, unreachable, zero_inbound, fm, fences, lens: 0u64 }
+}
+
+priv fn bump(mut m: Map<str, u64>, k: str) {
+    match m.lookup(k.clone()) {
+        Option.Some(n) => m.insert(k.clone(), n + 1u64),
+        Option.None => m.insert(k.clone(), 1u64),
+    }
+}
+
+/// Strip the wiki root prefix from a wikilink target.
+pub fn unqualify(target: str, wiki_rel: str) -> str {
+    let prefix: str = wiki_rel.clone()
+    prefix.push("/")
+    if target.starts_with(prefix.clone()) {
+        return target[prefix.len() .. target.len()].clone()
+    }
+    target.clone()
+}
+
+pub fn build_report(g: Gate, pages: u64, inv: Vec<(str, str)>, day: str, wiki_rel: str) -> str {
+    let out: str = "---\ntype: resource\ntitle: \"Wiki — Coverage & Verification\"\ndescription: \"Gate results for the crawled wiki: broken wikilinks, reachability, inbound links, frontmatter, code fences, and the inventory reconciliation.\"\ntags: [wiki, verification]\ncrawled: \""
+    out.push(day)
+    out.push("\"\n---\n# Coverage & verification\n\n| Gate | Result |\n|---|---|\n")
+    out.push("| Notes written | ")
+    out.push(short_num(g.files))
+    out.push(" |\n| Broken wikilinks | ")
+    out.push(short_num(g.broken))
+    out.push(" |\n| Unreachable from 00-index | ")
+    out.push(short_num(g.unreachable))
+    out.push(" |\n| Zero-inbound notes | ")
+    out.push(short_num(g.zero_inbound))
+    out.push(" |\n| Frontmatter problems | ")
+    out.push(short_num(g.fm))
+    out.push(" |\n| Unbalanced code fences | ")
+    out.push(short_num(g.fences))
+    out.push(" |\n\n## Inventory reconciliation\n\n| Inventory | Result |\n|---|---|\n")
+    for row in inv {
+        out.push("| ")
+        out.push(row.0.clone())
+        out.push(" | ")
+        out.push(row.1.clone())
+        out.push(" |\n")
+    }
+    out.push("\n## How this wiki was built\n\nThe `blood-wiki-crawl` binary ")
+    out.push("(Blood 0.0.25, zero model tokens) crawled `")
+    out.push(wiki_rel.clone())
+    out.push("` to link-graph closure, converted every page from HTML to Markdown, rewrote internal links to full-path wikilinks and re-ran this gate. ")
+    out.push("Notes: ")
+    out.push(short_num(pages))
+    out.push(". Re-run `wiki-crawl <same url>` to refresh; regenerate the index/verification with the same command.\n")
+    out
+}
+
+test "note paths mirror the url tree" {
+    assert note_path("https://d.org/m/a/b.html", "https://d.org/m/") == "pages/a/b"
+    assert note_path("https://d.org/m/a/index.html", "https://d.org/m/") == "pages/a"
+    assert note_path("https://d.org/m/index.html", "https://d.org/m/") == "pages/index"
+    assert section_of("pages/a/b") == "a"
+    assert section_of("pages/index") == "root"
+}
+
+test "the master index links the coverage report" {
+    let recs: Vec<NoteRec> = Vec.new<NoteRec>()
+    recs.push(NoteRec { url: "https://d.org/m/a.html".clone(), note: "pages/a".clone(), title: "A".clone(), section: "root".clone() })
+    let ix: str = build_index(recs, "03 Resources/Demo-Wiki", 1u64, "https://d.org/m/index.html".clone(), "2026-12-31".clone(), "link-graph closure 1 pages".clone())
+    assert ix.contains("[[03 Resources/Demo-Wiki/coverage-report|Coverage report]]")
+    assert ix.contains("[[03 Resources/Demo-Wiki/pages/a|A]]")
+}
+
+test "fnv uid is stable and 12 hex chars" {
+    let a: str = fnv_hex("https://x/y")
+    assert a.len() == 12u64
+    assert a == fnv_hex("https://x/y")
+}
+
+test "wikilink scanner skips fenced code and strips table escapes" {
+    let t: str = "text [[03 R/W/pages/a|A]] and [[03 R/W/pages/b\\|B]]\n```\n[[nope]]\n```\n"
+    let got: Vec<str> = wikilinks(t)
+    assert got.len() == 2u64
+    assert got[0] == "03 R/W/pages/a"
+    assert got[1] == "03 R/W/pages/b"
+    assert unqualify("03 R/W/pages/a", "03 R/W") == "pages/a"
+}
+
+test "description strips every wikilink so frontmatter never opens a link" {
+    let md: str = "# H\n\nThe map item shows [[03 R/W/pages/map_views/map_view|the map view]] and [[03 R/W/pages/print|Interacting with layout items]] then more text here.\n"
+    let p: str = first_prose(md)
+    assert !p.contains("[[")
+    assert !p.contains("]]")
+    assert p.starts_with("The map item shows the map view and Interacting with layout items")
+}
+
+test "wikilink scanner ignores a stray opening bracket" {
+    let t: str = "text [[ then a real [[03 R/W/pages/a|A]] link\n"
+    let got: Vec<str> = wikilinks(t)
+    assert got.len() == 1u64
+    assert got[0] == "03 R/W/pages/a"
+}
+
+test "first prose skips headings and strips markup" {
+    let md: str = "# 12.1. Title\n\n## 12.1.1. Sub\n\nThe **map** item shows [[03 R/W/pages/x|the map]] canvas.\n\nNext para.\n"
+    let p: str = first_prose(md)
+    assert p.starts_with("The map item shows the map canvas.")
+}

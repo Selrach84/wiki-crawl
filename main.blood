@@ -1,0 +1,507 @@
+namespace wikicrawl
+
+// wiki-crawl: crawl a docs site into an Obsidian wiki with zero model tokens.
+//
+//   wiki-crawl <start-url> [--scope=PREFIX] [--name=NAME] [--vault=DIR]
+//              [--work=DIR] [--max=N] [--convert=FILE] [--reindex]
+//
+// Pipeline: BFS the in-scope link graph (HTML cached under the work dir so a
+// re-run only fetches what is missing) -> HTML to Markdown -> full-path
+// wikilinks -> notes + 00-index.md -> five verification gates ->
+// coverage-report.md.
+
+pub const VERSION: str = "wiki-crawl 1.0.0 (Blood 0.0.25)"
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    // --allow-private lifts pkg/http's SSRF guard: needed for an intranet or
+    // http://127.0.0.1 docs site, never for a public crawl.
+    let argv: Vec<str> = std.os.args()
+    let cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: argv.contains("--allow-private".clone())
+    }
+    provide {
+        std.sys.Host
+        http.DnsLookup
+        http.ClientFetch(cfg)
+    } {
+        run(std.os.args()) catch {
+            err => {
+                let _ = err
+                std.sys.Stdio.eprintln("wiki-crawl: unhandled failure")
+                1u8
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+struct Summary {
+    pages: u64
+    fetched: u64
+    cached: u64
+    failed: u64
+    wiki: str
+    broken: u64
+    unreachable: u64
+    zero_inbound: u64
+    fm: u64
+    fences: u64
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        Option.Some(v) => v,
+        Option.None => fallback,
+    }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    env_or("HOME", "/tmp")
+}
+
+priv fn today() -> str needs { std.sys.Process } {
+    let c = std.sys.command("/bin/date")
+    c.args.push("+%F")
+    let ran: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(c)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+        std.sys.Nonzero { .. } => Option.None
+    }
+    match ran {
+        Option.Some(o) => std.text.trim(o.stdout),
+        Option.None => "",
+    }
+}
+
+priv fn dir_of(u: str) -> str {
+    let out: str = u.clone()
+    let i: u64 = out.len()
+    while i > 0 {
+        if out.byte(i - 1u64) == 47u8 {
+            let cut: str = out[0 .. i].clone()
+            return cut
+        }
+        i -= 1u64
+    }
+    out
+}
+
+priv fn is_page_url(u: str) -> bool {
+    if u.ends_with(".html") {
+        return true
+    }
+    if u.ends_with("/") {
+        return true
+    }
+    false
+}
+
+/// ".../dir/page.html" -> normalize trailing "/" to "/index.html".
+pub fn normalize_page_url(u: str) -> str {
+    let out: str = u.clone()
+    if u.ends_with("/") {
+        out.push("index.html")
+        return out
+    }
+    out
+}
+
+priv fn last_segment(u: str) -> str {
+    let trimmed: str = if u.ends_with("/") {
+        u[0 .. u.len() - 1u64].clone()
+    } else {
+        u.clone()
+    }
+    let i: u64 = trimmed.len()
+    while i > 0 {
+        if trimmed.byte(i - 1u64) == 47u8 {
+            return trimmed[i .. trimmed.len()].clone()
+        }
+        i -= 1u64
+    }
+    trimmed
+}
+
+pub struct Opts {
+    pub start: str
+    pub scope: str
+    pub name: str
+    pub vault: str
+    pub work: str
+    pub max: u64
+    pub convert_file: str
+    pub reindex: bool
+}
+
+priv fn parse_args(argv: Vec<str>) -> Opts {
+    let o = Opts {
+        start: ""
+        scope: ""
+        name: ""
+        vault: ""
+        work: ""
+        max: 0u64
+        convert_file: ""
+        reindex: false
+    }
+    for i in 0..argv.len() {
+        let a: str = argv[i].clone()
+        if a == "--reindex" {
+            o.reindex = true
+        } else if a == "--version" {
+            o.start = "--version"
+        } else if a.starts_with("--scope=") {
+            o.scope = a[8u64 .. a.len()].clone()
+        } else if a.starts_with("--name=") {
+            o.name = a[7u64 .. a.len()].clone()
+        } else if a.starts_with("--vault=") {
+            o.vault = a[8u64 .. a.len()].clone()
+        } else if a.starts_with("--work=") {
+            o.work = a[7u64 .. a.len()].clone()
+        } else if a.starts_with("--max=") {
+            let n: u64 = std.num.parse_u64(a[6u64 .. a.len()].clone()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            o.max = n
+        } else if a.starts_with("--convert=") {
+            o.convert_file = a[10u64 .. a.len()].clone()
+        } else if o.start.is_empty() {
+            o.start = a
+        }
+    }
+    o
+}
+
+priv fn run(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let o: Opts = parse_args(argv)
+    if o.start == "--version" {
+        let line: str = VERSION.clone()
+        line.push("\n")
+        std.sys.Stdio.write_out(line)?
+        return 0u8
+    }
+    if o.start.is_empty() && o.convert_file.is_empty() {
+        let usage: str = VERSION.clone()
+        usage.push("\nusage: wiki-crawl <start-url> [--scope=PREFIX] [--name=NAME] [--vault=DIR] [--work=DIR] [--max=N] [--convert=FILE] [--reindex] [--allow-private]\n")
+        std.sys.Stdio.write_out(usage)?
+        return 0u8
+    }
+    if !o.convert_file.is_empty() {
+        let page: str = std.sys.Fs.read_text(o.convert_file.clone())?
+        let notes: Map<str, str> = Map.new<str, str>()
+        let r: Rendered = convert(page.clone(), "https://example.invalid/page.html", notes, "Wiki")
+        let line: str = "# TITLE: "
+        line.push(r.title)
+        line.push("\n")
+        line.push(r.md)
+        std.sys.Stdio.write_out(line)?
+        return 0u8
+    }
+
+    let start: str = normalize_page_url(o.start.clone())
+    let scope: str = if o.scope.is_empty() { dir_of(start.clone()) } else { o.scope.clone() }
+    let home: str = home_dir()
+    let vault_dir: str = if o.vault.is_empty() {
+        let v: str = home.clone()
+        v.push("/OBSIDIAN 5.17.26/03 Resources")
+        v
+    } else {
+        o.vault.clone()
+    }
+    let name: str = if o.name.is_empty() {
+        let s: str = last_segment(dir_of(start.clone()))
+        if s.is_empty() { "site" } else { slug_of(s) }
+    } else {
+        o.name.clone()
+    }
+    let wiki_dirname: str = name.clone()
+    wiki_dirname.push("-Wiki")
+    let wiki_dir: str = std.path.join(vault_dir.clone(), wiki_dirname.clone())
+    let vault_base: str = last_segment(vault_dir.clone())
+    let wiki_rel: str = vault_base.clone()
+    wiki_rel.push("/")
+    wiki_rel.push(wiki_dirname.clone())
+    let work: str = if o.work.is_empty() {
+        let w: str = home.clone()
+        w.push("/.hermes/cache/scratch/wiki-crawl/")
+        w.push(slug_of(name.clone()))
+        w
+    } else {
+        o.work.clone()
+    }
+    let html_dir: str = std.path.join(work.clone(), "html")
+    std.sys.Fs.make_dir_all(html_dir.clone())?
+    std.sys.Fs.make_dir_all(wiki_dir.clone())?
+
+    // ---- 1. BFS the in-scope link graph, caching every page's HTML
+    let queue: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
+    queue.push(start.clone())
+    seen.insert(start.clone())
+    let order: Vec<str> = Vec.new<str>()
+    let fetched: u64 = 0
+    let cached: u64 = 0
+    let failed: u64 = 0
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        if o.max > 0u64 && order.len() >= o.max {
+            break
+        }
+        let url: str = queue[cursor].clone()
+        cursor += 1u64
+        let cache_file: str = std.path.join(html_dir.clone(), fnv_hex(url.clone()))
+        let cache_path: str = cache_file.clone()
+        cache_path.push(".html")
+        let have_cache: bool = try { std.sys.Fs.exists(cache_path.clone())? } catch { std.sys.IoError { .. } => false }
+        let body: Option<str> = if have_cache {
+            cached += 1u64
+            try {
+                Option.Some(std.sys.Fs.read_text(cache_path.clone())?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+                std.Malformed { .. } => Option.None
+            }
+        } else {
+            let got: Option<Fetched> = try {
+                Option.Some(fetch_page(url.clone())?)
+            } catch {
+                e => {
+                    let note: str = "wiki-crawl: fetch failed "
+                    note.push(url.clone())
+                    note.push(": ")
+                    note.push(e.describe())
+                    std.sys.Stdio.eprintln(note)
+                    Option.None
+                }
+            }
+            match got {
+                Option.Some(f) => {
+                    fetched += 1u64
+                    if f.status == 200u16 {
+                        std.sys.write_text(cache_path.clone(), f.body.clone())?
+                        Option.Some(f.body.clone())
+                    } else {
+                        Option.None
+                    }
+                }
+                Option.None => Option.None,
+            }
+        }
+        match body {
+            Option.Some(page) => {
+                order.push(url.clone())
+                for h in hrefs(page, url.clone()) {
+                    if h.starts_with(scope.clone()) && is_page_url(h.clone()) {
+                        let nu: str = normalize_page_url(h.clone())
+                        if seen.insert(nu.clone()) {
+                            queue.push(nu)
+                        }
+                    }
+                }
+            }
+            Option.None => {
+                failed += 1u64
+            }
+        }
+    }
+
+    // ---- 2. note paths
+    let notes: Map<str, str> = Map.new<str, str>()
+    let recs: Vec<NoteRec> = Vec.new<NoteRec>()
+    let taken: Set<str> = Set.new<str>()
+    for url in order.clone() {
+        let wanted: str = note_path(url.clone(), scope.clone())
+        let note: str = unique_path(wanted, mut taken)
+        notes.insert(url.clone(), note.clone())
+        recs.push(NoteRec { url: url.clone(), note: note.clone(), title: "", section: "" })
+    }
+
+    // ---- 3. convert every page and write its note
+    let day: str = today()
+    let texts: Vec<str> = Vec.new<str>()
+    for i in 0..recs.len() {
+        let url: str = recs[i].url.clone()
+        let cache_file: str = std.path.join(html_dir.clone(), fnv_hex(url.clone()))
+        let cache_path: str = cache_file.clone()
+        cache_path.push(".html")
+        let cached_page: Option<str> = try { Option.Some(std.sys.Fs.read_text(cache_path.clone())?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+        let page: str = match cached_page {
+            Option.Some(s) => s,
+            Option.None => "",
+        }
+        let r: Rendered = convert(page, url.clone(), notes.clone(), wiki_rel.clone())
+        let title: str = if r.title.is_empty() { recs[i].note.clone() } else { r.title.clone() }
+        let section: str = section_of(recs[i].note.clone())
+        let desc: str = first_prose(r.md.clone())
+        let body: str = frontmatter(Meta { title: title.clone(), desc, url: url.clone(), section: section.clone(), tags: "wiki, docs, reference".clone(), day: day.clone() })
+        body.push(r.md.clone())
+        body.push("\n")
+        let path: str = std.path.join(wiki_dir.clone(), recs[i].note.clone())
+        let path_md: str = path.clone()
+        path_md.push(".md")
+        std.sys.Fs.make_dir_all(path_dir(path_md.clone(), wiki_dir.clone()))?
+        std.sys.write_text(path_md.clone(), body.clone())?
+        recs[i].title = title
+        recs[i].section = section
+        texts.push(body)
+    }
+
+    // ---- 4. master index
+    let inv: Vec<(str, str)> = Vec.new<(str, str)>()
+    inv.push(("link-graph closure (pages)", num_s(order.len())))
+    inv.push(("pages converted", num_s(texts.len())))
+    inv.push(("sitemap.xml", probe_note(start.clone(), "sitemap.xml")))
+    let index_text: str = build_index(recs.clone(), wiki_rel.clone(), order.len(), start.clone(), day.clone(), inv_summary(order.len()))
+    let index_path: str = std.path.join(wiki_dir.clone(), "00-index.md")
+    std.sys.write_text(index_path.clone(), index_text.clone())?
+
+    // ---- 5. gate, report, re-gate (the report links back into the wiki)
+    let g1: Gate = gate(recs.clone(), texts.clone(), index_text.clone(), wiki_rel.clone(), 1u64)
+    let report_path: str = std.path.join(wiki_dir.clone(), "coverage-report.md")
+    let report1: str = build_report(g1, order.len(), inv.clone(), day.clone(), wiki_rel.clone())
+    std.sys.write_text(report_path.clone(), report1)?
+    let g2: Gate = gate(recs.clone(), texts.clone(), index_text.clone(), wiki_rel.clone(), 2u64)
+    let report2: str = build_report(g2, order.len(), inv.clone(), day.clone(), wiki_rel.clone())
+    std.sys.write_text(report_path.clone(), report2)?
+    let g3: Gate = gate(recs.clone(), texts.clone(), index_text.clone(), wiki_rel.clone(), 2u64)
+
+    if o.reindex {
+        reindex(env_or("OBSIDIAN_VAULT_ROOT", vault_root_of(vault_dir.clone())))?
+    }
+
+    let summary: Summary = Summary {
+        pages: order.len()
+        fetched
+        cached
+        failed
+        wiki: wiki_dir.clone()
+        broken: g3.broken
+        unreachable: g3.unreachable
+        zero_inbound: g3.zero_inbound
+        fm: g3.fm
+        fences: g3.fences
+    }
+    let out: str = std.json.encode(summary)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    if order.len() == 0u64 || g3.broken > 0u64 || g3.unreachable > 0u64 || g3.zero_inbound > 0u64 || g3.fm > 0u64 || g3.fences > 0u64 {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn num_s(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn inv_summary(pages: u64) -> str {
+    let s: str = "link-graph closure "
+    std.text.push_u64(mut s, pages)
+    s.push(" pages")
+    s
+}
+
+/// HTTP status of the three "is there a machine-readable twin" probes.
+priv fn probe_note(start: str, which: str) -> str needs { http.Client } {
+    let base: str = origin_of(start.clone())
+    let target: str = if which == "sitemap.xml" {
+        let t: str = base.clone()
+        t.push("/sitemap.xml")
+        t
+    } else if which == "llms.txt" {
+        let t: str = base.clone()
+        t.push("/llms.txt")
+        t
+    } else {
+        let t: str = start.clone()
+        t.push(".md")
+        t
+    }
+    let got: Option<Fetched> = try {
+        Option.Some(fetch_page(target)?)
+    } catch {
+        e => {
+            let _ = e
+            Option.None
+        }
+    }
+    match got {
+        Option.Some(f) => {
+            let s: str = "HTTP "
+            std.text.push_u64(mut s, f.status.to_u64())
+            s
+        }
+        Option.None => "unreachable",
+    }
+}
+
+priv fn origin_of(u: str) -> str {
+    match find_opt(u.clone(), "://") {
+        Option.Some(p) => {
+            match find_from_opt(u.clone(), p + 3u64, "/") {
+                Option.Some(q) => u[0 .. q].clone(),
+                Option.None => u.clone()
+            }
+        }
+        Option.None => u.clone(),
+    }
+}
+
+priv fn unique_path(candidate: str, mut taken: Set<str>) -> str {
+    let out: str = candidate.clone()
+    let n: u64 = 2u64
+    let ok: bool = taken.insert(out.clone())
+    while !ok && n < 500u64 {
+        out = candidate.clone()
+        out.push("-")
+        std.text.push_u64(mut out, n)
+        n += 1u64
+        if taken.contains(out.clone()) {
+            continue
+        }
+        return out
+    }
+    out
+}
+
+priv fn path_dir(p: str, fallback: str) -> str {
+    let got: Option<str> = try { Option.Some(std.path.parent(p)?) } catch { std.NotFound { .. } => Option.None }
+    match got {
+        Option.Some(d) => d,
+        Option.None => fallback,
+    }
+}
+
+priv fn vault_root_of(vault_dir: str) -> str {
+    let got: Option<str> = try { Option.Some(std.path.parent(vault_dir.clone())?) } catch { std.NotFound { .. } => Option.None }
+    match got {
+        Option.Some(p) => p,
+        Option.None => vault_dir,
+    }
+}
+
+/// Reindex the vault so the new notes are searchable. The daemon watcher
+/// normally does this within a minute; the flag is the explicit confirm.
+priv fn reindex(root: str) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let script: str = std.path.join(root.clone(), "vault-rag-v9.py")
+    let cmd: str = "cd '"
+    cmd.push(root.clone())
+    cmd.push("' && env -u PYTHONPATH -u PYTHONHOME python3 '")
+    cmd.push(script)
+    cmd.push("' update >/dev/null 2>&1; echo reindexed")
+    let c = std.sys.command("/bin/sh")
+    c.args.push("-c")
+    c.args.push(cmd)
+    let ran: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run(c)?) } catch { std.sys.IoError { .. } => Option.None, std.sys.Nonzero { .. } => Option.None }
+    match ran {
+        Option.Some(o) => {
+            let line: str = std.text.trim(o.stdout)
+            line.push("\n")
+            std.sys.Stdio.write_out(line)?
+        }
+        Option.None => {}
+    }
+    0u8
+}

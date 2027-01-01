@@ -1,0 +1,1019 @@
+namespace wikicrawl
+
+// HTML -> Markdown for a docs wiki, streaming and allocation-light.
+//
+// ponytail: no CSS selector engine and no DOM: the page is scanned as a token
+// stream, the article region is found by tag-depth matching on the first of
+// `itemprop="articleBody"` / `role="main"` / `<main>` / `<article>` / `<body>`.
+// Covers headings, paragraphs, lists, tables, fenced code, inline code, bold,
+// italic, links, images, rules. Ceiling: no nested-table reflow, no footnotes,
+// no definition-list semantics, link labels lose inner emphasis. Upgrade path is
+// a real tree walk (pkg/html is an emitter, not a parser, so that means writing
+// one).
+
+pub struct Rendered {
+    pub md: str
+    pub title: str
+}
+
+// ---------------------------------------------------------------- small utils
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 10u8 || b == 9u8 || b == 13u8
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 58u8 || b == 95u8
+}
+
+priv fn starts_at(s: str, at: u64, pat: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = pat.len()
+    if at + m > n {
+        return false
+    }
+    let k: u64 = 0
+    while k < m {
+        if s.byte(at + k) != pat.byte(k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+pub fn find_opt(s: str, pat: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        Option.Some(std.text.find(s, pat)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    r
+}
+
+pub fn find_from_opt(s: str, from: u64, pat: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        Option.Some(std.text.find_from(s, pat, from)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    r
+}
+
+fn collapse(s: str) -> str {
+    let words: Vec<str> = std.text.split_whitespace(s)
+    std.text.join(words, " ")
+}
+
+priv fn resolve(base: str, href: str) -> str {
+    let h: str = std.text.trim(href)
+    if h.is_empty() || h.starts_with("javascript:") || h.starts_with("mailto:") || h.starts_with("tel:") {
+        return ""
+    }
+    if h.starts_with("#") {
+        return "#"
+    }
+    let parsed = try {
+        std.url.resolve(base, h)?
+    } catch {
+        std.Malformed { .. } => return strip_fragment(h)
+    }
+    strip_fragment(parsed.href())
+}
+
+/// Attribute value lookup inside a raw attribute string (boundary-aware).
+pub fn attr_of(attrs: str, want: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(attrs)
+    let n: u64 = attrs.len()
+    let w: u64 = want.len()
+    let from: u64 = 0
+    while from + w <= n {
+        let pos: u64 = match find_from_opt(low, from, want) {
+            Option.Some(p) => p,
+            Option.None => return Option.None,
+        }
+        let boundary: bool = pos == 0 || is_space_byte(attrs.byte(pos - 1))
+        let eq_pos: u64 = pos + w
+        let e2: u64 = eq_pos
+        while e2 < n && is_space_byte(attrs.byte(e2)) {
+            e2 += 1
+        }
+        if boundary && e2 < n && attrs.byte(e2) == 61u8 {
+            let vs: u64 = e2 + 1u64
+            let v2: u64 = vs
+            while v2 < n && is_space_byte(attrs.byte(v2)) {
+                v2 += 1
+            }
+            if v2 >= n {
+                return Option.None
+            }
+            let q: u8 = attrs.byte(v2)
+            if q == 34u8 || q == 39u8 {
+                let e: u64 = v2 + 1u64
+                while e < n && attrs.byte(e) != q {
+                    e += 1
+                }
+                let val: str = ""
+                val.push(attrs[v2 + 1u64 .. e])
+                return Option.Some(val)
+            }
+            let e: u64 = v2
+            while e < n && !is_space_byte(attrs.byte(e)) && attrs.byte(e) != 62u8 {
+                e += 1
+            }
+            let val: str = ""
+            val.push(attrs[v2 .. e])
+            return Option.Some(val)
+        }
+        from = pos + 1u64
+    }
+    Option.None
+}
+
+// ------------------------------------------------------------ region + title
+
+/// Find the article region: the element carrying itemprop=articleBody, else
+/// role=main, else <main>, <article>, <body>, else the whole document.
+pub fn article_region(page: str) -> str {
+    let needles: Vec<str> = [
+        "itemprop=\"articleBody\""
+        "itemprop='articleBody'"
+        "role=\"main\""
+        "role='main'"
+        "<main"
+        "<article"
+        "<body"
+    ]
+    for needle in needles {
+        match find_opt(page, needle) {
+            Option.Some(pos) => {
+                match enclosing_element(page, pos) {
+                    Option.Some(r) => return r,
+                    Option.None => continue,
+                }
+            }
+            Option.None => continue,
+        }
+    }
+    page.clone()
+}
+
+/// Content of the element that contains `pos`: tag-depth matched.
+priv fn enclosing_element(page: str, pos: u64) -> Option<str> {
+    // walk back to the '<' that opens the tag holding this attribute
+    let start: u64 = pos
+    let found: bool = false
+    while start > 0 {
+        if page.byte(start) == 60u8 {
+            found = true
+            break
+        }
+        if page.byte(start) == 62u8 {
+            break
+        }
+        start -= 1u64
+    }
+    if !found {
+        return Option.None
+    }
+    let nm_start: u64 = start + 1u64
+    let j: u64 = nm_start
+    let n: u64 = page.len()
+    while j < n && is_name_byte(page.byte(j)) {
+        j += 1
+    }
+    if j <= nm_start {
+        return Option.None
+    }
+    let name: str = std.text.ascii_lower_str(page[nm_start .. j].clone())
+    if name.is_empty() || name == "body" {
+        // body: content is everything after the opening tag's '>'
+        let gt: u64 = find_tag_end(page, start) ?? n
+        let end: u64 = match find_from_opt(page, gt, "</body") {
+            Option.Some(p) => p,
+            Option.None => n,
+        }
+        return Option.Some(page[gt + 1u64 .. end].clone())
+    }
+    let depth: u64 = 0
+    let i: u64 = start
+    while i < n {
+        if page.byte(i) != 60u8 {
+            i += 1
+            continue
+        }
+        let closing: bool = i + 1u64 < n && page.byte(i + 1u64) == 47u8
+        let ns: u64 = if closing { i + 2u64 } else { i + 1u64 }
+        let k: u64 = ns
+        while k < n && is_name_byte(page.byte(k)) {
+            k += 1
+        }
+        let tname: str = std.text.ascii_lower_str(page[ns .. k].clone())
+        let gt: u64 = find_tag_end(page, i) ?? n
+        if tname == name {
+            if closing {
+                depth -= 1u64
+                if depth == 0 {
+                    return Option.Some(page[start .. i].clone())
+                }
+            } else if gt > 0 && page.byte(gt - 1u64) != 47u8 {
+                depth += 1u64
+            }
+        }
+        i = if gt < n { gt + 1u64 } else { n }
+    }
+    Option.None
+}
+
+/// Offset of the '>' that closes the tag starting at `at`, quote-aware.
+priv fn find_tag_end(page: str, at: u64) -> Option<u64> {
+    let n: u64 = page.len()
+    let k: u64 = at
+    let quote: u8 = 0
+    while k < n {
+        let c: u8 = page.byte(k)
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 62u8 {
+            return Option.Some(k)
+        }
+        k += 1
+    }
+    Option.None
+}
+
+/// First <h1> text (entities decoded, whitespace collapsed), else <title>
+/// trimmed at the first " — " / " | " separator.
+pub fn page_title(page: str, area: str) -> str {
+    let h1: str = first_heading(area, "h1")
+    if !h1.is_empty() {
+        return h1
+    }
+    let t: str = first_heading(page, "title")
+    if t.is_empty() {
+        return ""
+    }
+    let cut: str = t.clone()
+    for sep in [" — ", " - ", " | ", " – "] {
+        match find_opt(cut.clone(), sep) {
+            Option.Some(p) => {
+                if p > 0 {
+                    cut = std.text.trim(cut[0 .. p])
+                }
+            }
+            Option.None => {}
+        }
+    }
+    cut
+}
+
+priv fn first_heading(scope: str, tag: str) -> str {
+    let opener: str = "<"
+    opener.push(tag.clone())
+    let closer: str = "</"
+    closer.push(tag)
+    closer.push(">")
+    match find_opt(scope.clone(), opener) {
+        Option.Some(p) => {
+            let gt: u64 = find_tag_end(scope.clone(), p) ?? scope.len()
+            match find_from_opt(scope, gt, closer) {
+                Option.Some(e) => strip_tags(scope[gt + 1u64 .. e]),
+                Option.None => "",
+            }
+        }
+        Option.None => "",
+    }
+}
+
+/// Drop private-use icon glyphs (Sphinx permalink marks) and zero-width chars.
+pub fn strip_glyphs(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if (c >= 57344u32 && c <= 63743u32) || c == 8203u32 || c == 65279u32 {
+            continue
+        }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// Text of a fragment with its tags dropped and entities decoded.
+pub fn strip_tags(frag: str) -> str {
+    let out: str = ""
+    let n: u64 = frag.len()
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i < n {
+        if frag.byte(i) != 60u8 {
+            i += 1
+            continue
+        }
+        if i > text_start {
+            out.push(html.decode_entities(frag[text_start .. i].clone()))
+        }
+        let gt: u64 = find_tag_end(frag, i) ?? n
+        i = if gt < n { gt + 1u64 } else { n }
+        text_start = i
+    }
+    if text_start < n {
+        out.push(html.decode_entities(frag[text_start .. n].clone()))
+    }
+    collapse(strip_glyphs(out))
+}
+
+// ------------------------------------------------------------------- emitter
+
+priv struct Emitter {
+    out: str
+    cell_buf: str
+    pre_buf: str
+    link_buf: str
+    href: Option<str>
+    link_is_img: bool
+    in_pre: bool
+    in_cell: bool
+    in_link: bool
+    in_table: bool
+    pend_bold: u8
+    pend_ital: u8
+    pend_code: u8
+    pend_li: bool
+    li_marker: str
+    rows: Vec<Vec<str>>
+    row: Vec<str>
+    lists: Vec<u8>
+    counters: Vec<u64>
+    base: str
+    notes: Map<str, str>
+    wiki_rel: str
+}
+
+/// Close the current block: trim the trailing space and force a blank line.
+fn block(mut e: Emitter) {
+    if e.pend_li || e.out.is_empty() {
+        return
+    }
+    let t: str = std.text.trim_end(e.out)
+    e.out = t
+    if e.out.is_empty() {
+        return
+    }
+    let tight: bool = !e.lists.is_empty()
+    if tight {
+        if !e.out.ends_with("\n") {
+            e.out.push("\n")
+        }
+        return
+    }
+    if !e.out.ends_with("\n\n") {
+        if !e.out.ends_with("\n") {
+            e.out.push("\n")
+        }
+        e.out.push("\n")
+    }
+}
+
+priv fn Emitter.push_text(mut e: Emitter, s: str) {
+    let dec: str = strip_glyphs(html.decode_entities(s))
+    if e.in_pre {
+        e.pre_buf.push(dec)
+        return
+    }
+    if e.in_link {
+        let words: Vec<str> = std.text.split_whitespace(dec)
+        for w in move words {
+            if !e.link_buf.is_empty() {
+                e.link_buf.push(" ")
+            }
+            e.link_buf.push(w)
+        }
+        return
+    }
+    if e.in_cell {
+        let words: Vec<str> = std.text.split_whitespace(dec)
+        for w in move words {
+            if !e.cell_buf.is_empty() && !is_tight_punct(w.clone()) {
+                let lastc: u8 = e.cell_buf.byte(e.cell_buf.len() - 1u64)
+                if lastc != 96u8 && lastc != 40u8 {
+                    e.cell_buf.push(" ")
+                }
+            }
+            e.cell_buf.push(w)
+        }
+        return
+    }
+    let words: Vec<str> = std.text.split_whitespace(dec)
+    for w in move words {
+        let punct: bool = is_tight_punct(w.clone())
+        if !e.out.is_empty() && !punct {
+            let last: u8 = e.out.byte(e.out.len() - 1u64)
+            if last != 10u8 && last != 32u8 {
+                e.out.push(" ")
+            }
+        }
+        e.flush_pending()
+        e.out.push(w)
+    }
+}
+
+priv fn is_tight_punct(w: str) -> bool {
+    if w.is_empty() {
+        return false
+    }
+    let b: u8 = w.byte(0)
+    b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 41u8 || b == 63u8 || b == 33u8 || b == 93u8
+}
+
+/// Emit any deferred emphasis openers once real text is about to be written.
+priv fn Emitter.flush_pending(mut e: Emitter) {
+    if e.in_link || e.in_cell {
+        return
+    }
+    if e.pend_li {
+        e.out.push(e.li_marker.clone())
+        e.pend_li = false
+    }
+    while e.pend_bold > 0u8 {
+        e.out.push("**")
+        e.pend_bold -= 1u8
+    }
+    while e.pend_ital > 0u8 {
+        e.out.push("*")
+        e.pend_ital -= 1u8
+    }
+    while e.pend_code > 0u8 {
+        e.out.push("`")
+        e.pend_code -= 1u8
+    }
+}
+
+/// Close an emphasis span right after the last written word.
+priv fn Emitter.close_emph(mut e: Emitter, mark: str) {
+    if e.in_link || e.in_cell || e.out.is_empty() {
+        return
+    }
+    let last: u8 = e.out.byte(e.out.len() - 1u64)
+    if last != 10u8 && last != 32u8 {
+        e.out.push(mark)
+    }
+}
+
+priv fn Emitter.open_link(mut e: Emitter, href: str) {
+    e.in_link = true
+    e.href = Option.Some(href.clone())
+    e.link_buf.clear()
+    e.link_is_img = false
+}
+
+priv fn Emitter.close_link(mut e: Emitter) {
+    if !e.in_link {
+        return
+    }
+    e.in_link = false
+    let href: str = match e.href.clone() {
+        Option.Some(h) => h,
+        Option.None => "",
+    }
+    e.href = Option.None
+    let label: str = sanitize_label(collapse(e.link_buf.clone()))
+    e.link_buf.clear()
+    if label.is_empty() {
+        return
+    }
+    if href.is_empty() {
+        e.push_text(label)
+        return
+    }
+    if href == "#" {
+        e.push_text(label)
+        return
+    }
+    let target: Option<str> = e.notes.lookup(href) // url -> note path
+    match target {
+        Option.Some(note) => {
+            let link: str = "[["
+            link.push(e.wiki_rel.clone())
+            link.push("/")
+            link.push(note)
+            link.push("|")
+            link.push(label)
+            link.push("]]")
+            if e.in_cell {
+                e.cell_buf.push(link)
+            } else {
+                e.raw(link)
+            }
+        }
+        Option.None => {
+            let link: str = "["
+            link.push(label)
+            link.push("](")
+            link.push(href)
+            link.push(")")
+            if e.in_cell {
+                e.cell_buf.push(link)
+            } else {
+                e.raw(link)
+            }
+        }
+    }
+}
+
+/// Append already-formed markdown without word collapsing.
+priv fn Emitter.raw(mut e: Emitter, s: str) {
+    if e.in_link {
+        e.link_buf.push(s)
+        return
+    }
+    if e.in_cell {
+        e.cell_buf.push(s)
+        return
+    }
+    if !e.out.is_empty() {
+        let last: u8 = e.out.byte(e.out.len() - 1u64)
+        if last != 10u8 && last != 32u8 && !s.is_empty() && !s.starts_with(".") && !s.starts_with(",") && !s.starts_with(")") {
+            e.out.push(" ")
+        }
+    }
+    e.out.push(s)
+}
+
+priv fn Emitter.push_image(mut e: Emitter, alt: str, src: str) {
+    let img: str = "!["
+    img.push(sanitize_label(alt))
+    img.push("](")
+    img.push(src)
+    img.push(")")
+    if e.in_link {
+        e.link_is_img = true
+        e.link_buf.push(img)
+        return
+    }
+    e.raw(img)
+}
+
+priv fn sanitize_label(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c == 91u32 || c == 93u32 || c == 124u32 {
+            continue
+        }
+        std.text.push_char(mut out, c)
+    }
+    std.text.trim(out)
+}
+
+priv fn Emitter.emit_table(mut e: Emitter) {
+    if e.rows.is_empty() {
+        return
+    }
+    block(mut e)
+    let lines: str = ""
+    let first: bool = true
+    for r in e.rows.clone() {
+        let cols: u64 = r.len()
+        let line: str = "|"
+        for c in 0..cols {
+            line.push(" ")
+            line.push(r[c].clone())
+            line.push(" |")
+        }
+        if !first {
+            lines.push(line.clone())
+            lines.push("\n")
+        } else {
+            lines.push(line.clone())
+            lines.push("\n|")
+            for c in 0..cols {
+                lines.push(" --- |")
+            }
+            lines.push("\n")
+            first = false
+        }
+    }
+    e.out.push(lines)
+    block(mut e)
+}
+
+// ------------------------------------------------------------------- convert
+
+/// Convert one page to markdown. `notes` maps absolute page URL -> note path
+/// relative to the wiki root; anything else is emitted as a plain link.
+pub fn convert(page: str, page_url: str, notes: Map<str, str>, wiki_rel: str) -> Rendered {
+    let area: str = article_region(page)
+    let title: str = page_title(page, area)
+    let e = Emitter {
+        out: ""
+        cell_buf: ""
+        pre_buf: ""
+        link_buf: ""
+        href: Option.None
+        link_is_img: false
+        in_pre: false
+        in_cell: false
+        in_link: false
+        in_table: false
+        pend_bold: 0u8
+        pend_ital: 0u8
+        pend_code: 0u8
+        pend_li: false
+        li_marker: ""
+        rows: Vec.new<Vec<str>>()
+        row: Vec.new<str>()
+        lists: Vec.new<u8>()
+        counters: Vec.new<u64>()
+        base: page_url.clone()
+        notes: notes.clone()
+        wiki_rel: wiki_rel.clone()
+    }
+    scan(mut e, area)
+    let md: str = std.text.trim(e.out)
+    Rendered { md, title }
+}
+
+priv fn scan(mut e: Emitter, src: str) {
+    let n: u64 = src.len()
+    let low: str = std.text.ascii_lower_str(src)
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i < n {
+        if src.byte(i) != 60u8 {
+            i += 1
+            continue
+        }
+        if i > text_start {
+            e.push_text(src[text_start .. i])
+        }
+        if i + 1u64 >= n {
+            break
+        }
+        if starts_at(src, i, "<!--") {
+            let end: u64 = find_from_opt(low, i + 4u64, "-->") ?? n
+            i = if end == n { n } else { end + 3u64 }
+            text_start = i
+            continue
+        }
+        let next: u8 = src.byte(i + 1u64)
+        if next == 33u8 || next == 63u8 {
+            let gt: u64 = find_tag_end(src, i) ?? n
+            i = if gt < n { gt + 1u64 } else { n }
+            text_start = i
+            continue
+        }
+        let closing: bool = next == 47u8
+        let ns: u64 = if closing { i + 2u64 } else { i + 1u64 }
+        let j: u64 = ns
+        while j < n && is_name_byte(src.byte(j)) {
+            j += 1
+        }
+        let name: str = std.text.ascii_lower_str(src[ns .. j].clone())
+        let gt: u64 = find_tag_end(src, i) ?? n
+        let raw_attrs: str = if gt > j { std.text.trim(src[j .. gt]) } else { "" }
+        i = if gt < n { gt + 1u64 } else { n }
+        text_start = i
+
+        if e.in_pre {
+            if name == "pre" && closing {
+                let body: str = std.text.trim_end(e.pre_buf.clone())
+                e.pre_buf.clear()
+                e.in_pre = false
+                block(mut e)
+                e.out.push("```\n")
+                e.out.push(body)
+                e.out.push("\n```\n")
+                block(mut e)
+            }
+            continue
+        }
+
+        if !closing {
+            if name == "pre" {
+                block(mut e)
+                e.in_pre = true
+                e.pre_buf.clear()
+                continue
+            }
+            if skip_element(name, raw_attrs) {
+                let end: u64 = skip_to_close(low, i, name)
+                i = end
+                text_start = i
+                continue
+            }
+            if name == "img" {
+                let alt: str = match attr_of(raw_attrs, "alt") {
+                    Option.Some(a) => html.decode_entities(a),
+                    Option.None => "",
+                }
+                let src_raw: str = match attr_of(raw_attrs, "src") {
+                    Option.Some(s) => html.decode_entities(s),
+                    Option.None => "",
+                }
+                let abs: str = if src_raw.is_empty() || src_raw.starts_with("data:") {
+                    src_raw
+                } else {
+                    resolve(e.base.clone(), src_raw)
+                }
+                if !abs.is_empty() {
+                    e.push_image(alt, abs)
+                }
+                continue
+            }
+            if name == "a" {
+                match attr_of(raw_attrs, "href") {
+                    Option.Some(h) => {
+                        let abs: str = resolve(e.base.clone(), html.decode_entities(h))
+                        e.open_link(abs)
+                    }
+                    Option.None => {
+                        e.open_link("")
+                    }
+                }
+                continue
+            }
+            if name == "br" {
+                if e.in_cell || e.in_link {
+                    continue
+                }
+                e.out.push("\n")
+                continue
+            }
+            if name == "hr" {
+                block(mut e)
+                e.out.push("---\n")
+                block(mut e)
+                continue
+            }
+            if name == "td" || name == "th" {
+                e.in_cell = true
+                e.cell_buf.clear()
+                continue
+            }
+            if name == "tr" {
+                e.row = Vec.new<str>()
+                continue
+            }
+            if name == "table" {
+                block(mut e)
+                e.in_table = true
+                e.rows = Vec.new<Vec<str>>()
+                continue
+            }
+            if name == "li" {
+                let depth: u64 = if e.lists.is_empty() { 1u64 } else { e.lists.len() }
+                let kind: u8 = if e.lists.is_empty() { 0u8 } else { e.lists[e.lists.len() - 1u64] }
+                e.ensure_line_start()
+                let marker: str = ""
+                let k: u64 = 1u64
+                while k < depth {
+                    marker.push("  ")
+                    k += 1u64
+                }
+                if kind == 1u8 && !e.counters.is_empty() {
+                    let last: u64 = e.counters.len() - 1u64
+                    let n1: u64 = e.counters[last]
+                    e.counters[last] = n1 + 1u64
+                    std.text.push_u64(mut marker, n1)
+                    marker.push(". ")
+                } else {
+                    marker.push("- ")
+                }
+                e.li_marker = marker
+                e.pend_li = true
+                continue
+            }
+            if name == "ul" || name == "ol" {
+                block(mut e)
+                if name == "ol" {
+                    e.lists.push(1u8)
+                    e.counters.push(1u64)
+                } else {
+                    e.lists.push(0u8)
+                    e.counters.push(0u64)
+                }
+                continue
+            }
+            if name.len() == 2 && name.byte(0) == 104u8 && name.byte(1) >= 49u8 && name.byte(1) <= 54u8 {
+                block(mut e)
+                let lvl: u64 = (name.byte(1) - 48u8).to_u64()
+                e.ensure_line_start()
+                let k: u64 = 0
+                while k < lvl {
+                    e.out.push("#")
+                    k += 1u64
+                }
+                e.out.push(" ")
+                continue
+            }
+            if name == "b" || name == "strong" {
+                if !e.in_cell && !e.in_link {
+                    e.pend_bold += 1u8
+                }
+                continue
+            }
+            if name == "i" || name == "em" {
+                if !e.in_cell && !e.in_link {
+                    e.pend_ital += 1u8
+                }
+                continue
+            }
+            if name == "code" || name == "kbd" {
+                if e.in_link {
+                    continue
+                }
+                if e.in_cell {
+                    e.cell_buf.push("`")
+                } else {
+                    e.pend_code += 1u8
+                }
+                continue
+            }
+            if is_block_tag(name) {
+                block(mut e)
+            }
+            continue
+        }
+
+        // closing tags
+        if name == "a" {
+            e.close_link()
+            continue
+        }
+        if name == "td" || name == "th" {
+            let cell: str = collapse(e.cell_buf.clone())
+            e.cell_buf.clear()
+            e.in_cell = false
+            e.row.push(cell)
+            continue
+        }
+        if name == "tr" {
+            if !e.row.is_empty() {
+                e.rows.push(e.row.clone())
+                e.row = Vec.new<str>()
+            }
+            continue
+        }
+        if name == "table" {
+            e.in_table = false
+            e.emit_table()
+            if !e.lists.is_empty() {
+                // nothing: list state is independent of tables
+            }
+            continue
+        }
+        if name == "li" {
+            continue
+        }
+        if name == "ul" || name == "ol" {
+            block(mut e)
+            if !e.lists.is_empty() {
+                let popped = e.lists.pop() catch { std.NotFound { .. } => 0u8 }
+                let popped2 = e.counters.pop() catch { std.NotFound { .. } => 0u64 }
+                let _ = popped
+                let _ = popped2
+            }
+            continue
+        }
+        if name == "b" || name == "strong" {
+            e.close_emph("**")
+            continue
+        }
+        if name == "i" || name == "em" {
+            e.close_emph("*")
+            continue
+        }
+        if name == "code" || name == "kbd" {
+            if e.in_link {
+                continue
+            }
+            if e.in_cell {
+                e.cell_buf.push("`")
+            } else {
+                e.close_emph("`")
+            }
+            continue
+        }
+        if name.len() == 2 && name.byte(0) == 104u8 && name.byte(1) >= 49u8 && name.byte(1) <= 54u8 {
+            block(mut e)
+            continue
+        }
+        if is_block_tag(name) {
+            block(mut e)
+        }
+    }
+    if text_start < n {
+        e.push_text(src[text_start .. n])
+    }
+    if !e.in_pre {
+        block(mut e)
+    }
+    if e.in_table {
+        e.emit_table()
+    }
+}
+
+priv fn Emitter.ensure_line_start(mut e: Emitter) {
+    if e.out.is_empty() {
+        return
+    }
+    if !e.out.ends_with("\n") {
+        e.out.push("\n")
+    }
+}
+
+priv fn is_block_tag(name: str) -> bool {
+    match name {
+        "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "aside" | "ul" | "ol" | "table" | "tr" | "dl" | "dt" | "dd" | "figure" | "figcaption" | "form" | "body" | "html" | "li" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "hr" | "caption" => true,
+        _ => false,
+    }
+}
+
+/// Elements whose whole subtree is dropped: chrome, scripts, and Sphinx's
+/// permalink anchors.
+priv fn skip_element(name: str, attrs: str) -> bool {
+    match name {
+        "script" | "style" | "noscript" | "svg" | "template" | "iframe" | "button" | "nav" | "form" => true,
+        "a" => {
+            match attr_of(attrs, "class") {
+                Option.Some(c) => std.text.ascii_lower_str(c).contains("headerlink"),
+                Option.None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Offset just past the matching close tag of `name` (depth matched).
+priv fn skip_to_close(low: str, from: u64, name: str) -> u64 {
+    let n: u64 = low.len()
+    let depth: u64 = 1
+    let i: u64 = from
+    while i < n {
+        if low.byte(i) != 60u8 {
+            i += 1
+            continue
+        }
+        let closing: bool = i + 1u64 < n && low.byte(i + 1u64) == 47u8
+        let ns: u64 = if closing { i + 2u64 } else { i + 1u64 }
+        let k: u64 = ns
+        while k < n && is_name_byte(low.byte(k)) {
+            k += 1
+        }
+        let tname: str = low[ns .. k].clone()
+        let gt: u64 = find_tag_end(low, i) ?? n
+        if tname == name {
+            if closing {
+                depth -= 1u64
+                if depth == 0 {
+                    return if gt < n { gt + 1u64 } else { n }
+                }
+            } else {
+                depth += 1u64
+            }
+        }
+        i = if gt < n { gt + 1u64 } else { n }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------- tests
+
+test "converts a docs page to markdown with wikilinks" {
+    let page: str = "<html><head><title>Demo &amp; Co — Docs</title><style>p{color:red}</style></head><body><nav>junk</nav><div itemprop=\"articleBody\"><h1>2.1. Intro</h1><p>Hello <b>world</b>, see <a class=\"reference internal\" href=\"other.html#x\">the other page</a> and <a href=\"https://example.com/e\">external</a>.</p><ul><li>one</li><li>two</li></ul><pre>let x = 1;\n</pre><p><img src=\"../img/a.png\" alt=\"A\"></p><table><tr><th>K</th><th>V</th></tr><tr><td>a</td><td>1</td></tr></table><a class=\"headerlink\" href=\"#intro\">\u{f0c1}</a></div><footer>noise</footer></body></html>"
+    let notes: Map<str, str> = Map.new<str, str>()
+    notes.insert("https://docs.example.com/manual/other.html", "pages/other")
+    let r: Rendered = convert(page, "https://docs.example.com/manual/intro.html", notes, "03 Resources/Demo-Wiki")
+    assert r.title == "2.1. Intro"
+    assert r.md.contains("# 2.1. Intro")
+    assert r.md.contains("Hello **world**, see [[03 Resources/Demo-Wiki/pages/other|the other page]] and [external](https://example.com/e).")
+    assert r.md.contains("- one")
+    assert r.md.contains("```\nlet x = 1;\n```")
+    assert r.md.contains("![A](https://docs.example.com/img/a.png)")
+    assert r.md.contains("| K | V |")
+    assert r.md.contains("| --- | --- |")
+    assert r.md.contains("| a | 1 |")
+    assert !r.md.contains("junk")
+    assert !r.md.contains("noise")
+    assert !r.md.contains("color:red")
+    assert !r.md.contains("headerlink")
+}
+
+test "title falls back to the document title minus the site suffix" {
+    let page: str = "<html><head><title>Widgets - Example Docs</title></head><body><p>body</p></body></html>"
+    let notes: Map<str, str> = Map.new<str, str>()
+    let r: Rendered = convert(page, "https://example.com/w.html", notes, "W")
+    assert r.title == "Widgets"
+    assert r.md == "body"
+}
+
+test "relative links resolve against the page url and skip-link fragments stay text" {
+    let page: str = "<p>a <a href=\"../up.html\">up</a> b <a href=\"#top\">top</a> c <a href=\"mailto:x@y.z\">mail</a></p>"
+    let notes: Map<str, str> = Map.new<str, str>()
+    let r: Rendered = convert(page, "https://e.com/a/b/page.html", notes, "W")
+    assert r.md.contains("[up](https://e.com/a/up.html)")
+    assert r.md.contains(" b top c ")
+    assert r.md.contains("mail")
+}
